@@ -34,7 +34,7 @@ const char* WIFI_PASS = "12345678";
 
 // --- FIREBASE ---
 // Ganti dengan URL Realtime Database (tanpa tanda "/" di akhir)
-#define FIREBASE_HOST "https://conveyor-warna-loadcell-default-rtdb.asia-southeast1.firebasedatabase.app/"
+#define FIREBASE_HOST "https://conveyor-warna-loadcell-default-rtdb.asia-southeast1.firebasedatabase.app"
 #define FIREBASE_AUTH "rK8R4bJsZy8FMNNcWaKU3GCDHYVBv0WRgkrLpM9L"
 
 // Interval kirim ke Firebase (ms)
