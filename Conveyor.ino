@@ -1,6 +1,8 @@
 #include <Arduino.h>
 #include <WiFi.h>
 #include <WebServer.h>
+#include <HTTPClient.h>
+#include <WiFiClientSecure.h>
 #include <Preferences.h>
 #include <HX711.h>
 #include <ESP32Servo.h>
@@ -10,9 +12,9 @@
 #include <ctype.h>
 
 // ================================================================
-// PROJEK UAS INSTRUMENTASI & SISTEM KENDALI                                          
-// ESP32-U / WROOM-32U 38 pin, conveyor RGB tiga keranjang                            
-// Kalibrasi dan START/STOP via Serial Monitor; web monitoring.                       
+// PROJEK UAS INSTRUMENTASI & SISTEM KENDALI
+// ESP32-U / WROOM-32U 38 pin, conveyor RGB tiga keranjang
+// Kalibrasi dan START/STOP via Serial Monitor; web & Firebase.
 // ================================================================
 
 // --- GPIO (ESP32 klasik WROOM-32U, bukan ESP32-S3/C3) ---
@@ -25,6 +27,21 @@ const int COLOR_S2 = 16, COLOR_S3 = 17, COLOR_OUT = 34;
 const int MOTOR_EN = 22, MOTOR_IN1 = 13, MOTOR_IN2 = 23;
 const int FC_ACTIVE = LOW; // Jika modul FC51 aktif HIGH, ubah menjadi HIGH.
 const bool MOTOR_REVERSE = false; // Ubah jika arah motor terbalik.
+
+// --- WIFI INTERNET (untuk akses Firebase) ---
+const char* WIFI_SSID = "CONVEYOR";
+const char* WIFI_PASS = "12345678";
+
+// --- FIREBASE ---
+// Ganti dengan URL Realtime Database (tanpa tanda "/" di akhir)
+#define FIREBASE_HOST "https://conveyor-warna-loadcell-default-rtdb.asia-southeast1.firebasedatabase.app/"
+#define FIREBASE_AUTH "rK8R4bJsZy8FMNNcWaKU3GCDHYVBv0WRgkrLpM9L"
+
+// Interval kirim ke Firebase (ms)
+const unsigned long FIREBASE_INTERVAL_MS = 2500;
+unsigned long lastFirebaseSend = 0;
+unsigned long lastWifiRetry = 0;
+bool firebaseOK = false;
 
 // --- Pengaturan dan batas awal ---
 const char* AP_NAME = "CONVEYOR-UAS";
@@ -592,7 +609,9 @@ void printMenu(){
   Serial.println("1=merah  2=hijau  3=biru; kosongkan timbangan saat TARE.");
 }
 void printStatus(){
-  Serial.printf("\n%s | Motor %s | target %s\n",phaseText(),motorOn?"ON":"OFF",target<0?"-":NAME[target]);
+  Serial.printf("\n%s | Motor %s | target %s | WiFi %s | FB %s\n",
+    phaseText(),motorOn?"ON":"OFF",target<0?"-":NAME[target],
+    WiFi.status()==WL_CONNECTED?"OK":"OFF",firebaseOK?"OK":"OFF");
   for(int i=0;i<3;i++){
     Bin &b=bins[i];
     Serial.printf("%s HX%d | ADC %ld | %s",NAME[i],i+1,b.raw,binStatus(i));
@@ -802,6 +821,85 @@ void sendStatus(){
 }
 
 // ================================================================
+// KONEKSI FIREBASE (REALTIME DATABASE REST API)
+// ================================================================
+void updateWiFiSTA() {
+  if (WiFi.status() == WL_CONNECTED) return;
+  if (millis() - lastWifiRetry < 10000) return;
+  lastWifiRetry = millis();
+  Serial.println("Mencoba konek ke Wi-Fi internet...");
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+}
+
+String buildStatusJSON() {
+  String s;
+  s.reserve(1500);
+  s = "{\"motor\":"; jBool(s, motorOn);
+  s += ",\"armed\":"; jBool(s, armed);
+  s += ",\"allFull\":"; jBool(s, allFull());
+  s += ",\"phase\":"; jText(s, phaseText());
+  s += ",\"fault\":"; jText(s, faultText);
+  s += ",\"target\":"; s += String(target);
+  s += ",\"detected\":"; s += String(colorFresh() ? detected : -2);
+  s += ",\"rgb\":{\"r\":"; jNum(s, rgb[0], 1);
+  s += ",\"g\":"; jNum(s, rgb[1], 1);
+  s += ",\"b\":"; jNum(s, rgb[2], 1);
+  s += "},\"bins\":{";
+  const char* keys[3] = {"merah", "hijau", "biru"};
+  for (int i = 0; i < 3; i++) {
+    Bin &b = bins[i];
+    bool valid = weightValid(i);
+    if (i) s += ",";
+    s += "\""; s += keys[i]; s += "\":{";
+    s += "\"weight\":"; jNum(s, valid ? displayWeight(i) : 0, 1);
+    s += ",\"limit\":"; jNum(s, cfg.limit[i], 1);
+    s += ",\"count\":"; s += String((unsigned long)b.count);
+    s += ",\"full\":"; jBool(s, valid && b.full);
+    s += ",\"fc\":"; jBool(s, b.fcStable);
+    s += ",\"gate\":"; jBool(s, b.gate);
+    s += ",\"status\":"; jText(s, binStatus(i));
+    s += "}";
+  }
+  s += "},\"updatedAt\":"; s += String(millis());
+  s += "}";
+  return s;
+}
+
+void sendToFirebase() {
+  if (WiFi.status() != WL_CONNECTED) {
+    firebaseOK = false;
+    return;
+  }
+  // Hindari request HTTP saat barang sedang disortir agar sensor tidak telat terbaca
+  if (phase == CLASSIFY || phase == MOVING || phase == WAIT_DROP) return;
+  if (millis() - lastFirebaseSend < FIREBASE_INTERVAL_MS) return;
+  lastFirebaseSend = millis();
+
+  WiFiClientSecure client;
+  client.setInsecure();
+
+  HTTPClient http;
+  String url = String(FIREBASE_HOST) + "/conveyor/status.json?auth=" + String(FIREBASE_AUTH);
+
+  if (!http.begin(client, url)) {
+    firebaseOK = false;
+    return;
+  }
+  http.setTimeout(1500);
+  http.addHeader("Content-Type", "application/json");
+
+  String payload = buildStatusJSON();
+  int code = http.PATCH(payload);
+  if (code == 200) {
+    firebaseOK = true;
+  } else {
+    firebaseOK = false;
+    Serial.printf("Firebase gagal, HTTP code: %d\n", code);
+  }
+  http.end();
+}
+
+// ================================================================
 // SETUP DAN LOOP
 // ================================================================
 void setup(){
@@ -822,15 +920,18 @@ void setup(){
     if(factorOK(i))b.message="Faktor tersimpan; kosongkan keranjang dan TARE";
     // Offset tidak disimpan: TARE manual setiap boot.
   }
-  WiFi.mode(WIFI_AP);
+  WiFi.mode(WIFI_AP_STA);
   if(!WiFi.softAP(AP_NAME,AP_PASSWORD))Serial.println("Wi-Fi AP gagal.");
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  lastWifiRetry = millis();
+
   server.on("/",HTTP_GET,[](){server.send_P(200,"text/html; charset=utf-8",PAGE);});
   server.on("/api/status",HTTP_GET,sendStatus);
   server.onNotFound([](){server.send(404,"text/plain","Not found");});
   server.begin();
   Serial.println("\nESP32-U CONVEYOR RGB READY");
-  Serial.print("Wi-Fi: ");Serial.println(AP_NAME);
-  Serial.print("Web: http://");Serial.println(WiFi.softAPIP());
+  Serial.print("Wi-Fi AP: ");Serial.println(AP_NAME);
+  Serial.print("Web Lokal: http://");Serial.println(WiFi.softAPIP());
   printMenu();
 }
 void loop(){
@@ -840,6 +941,8 @@ void loop(){
   updateColor();updateFC();updateColorJob();
   control();
   server.handleClient();
+  updateWiFiSTA();
+  sendToFirebase();
   updateFC();
   if(monitorSerial && millis()-lastPrint>=1800){lastPrint=millis();printStatus();}
   delay(1);
